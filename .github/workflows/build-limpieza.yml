@@ -1,0 +1,45 @@
+name: build-limpieza
+on:
+  push:
+    branches: [build-limpieza]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar
+        run: |
+          set -e
+          swift --version
+          APP=Limpieza.app
+          mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
+          swiftc -O -parse-as-library -target arm64-apple-macos14.0 -o bin-arm64 Sources/*.swift
+          swiftc -O -parse-as-library -target x86_64-apple-macos14.0 -o bin-x86 Sources/*.swift
+          lipo -create bin-arm64 bin-x86 -output $APP/Contents/MacOS/Limpieza
+          cp Info.plist $APP/Contents/Info.plist
+          ICONSET=AppIcon.iconset; mkdir -p $ICONSET
+          for s in 16 32 128 256 512; do
+            sips -z $s $s AppIcon.png --out $ICONSET/icon_${s}x${s}.png >/dev/null
+            d=$((s*2)); sips -z $d $d AppIcon.png --out $ICONSET/icon_${s}x${s}@2x.png >/dev/null
+          done
+          iconutil -c icns $ICONSET -o $APP/Contents/Resources/AppIcon.icns
+          codesign --force --deep --sign - $APP
+          codesign -dv $APP 2>&1 | head -5
+          ditto -c -k --keepParent $APP Limpieza.zip
+      - name: Captura
+        continue-on-error: true
+        run: |
+          open Limpieza.app
+          sleep 10
+          screencapture -x shot1.png || true
+          osascript -e 'tell application "System Events" to keystroke "e" using command down' || true
+          sleep 25
+          screencapture -x shot2.png || true
+          pgrep -l Limpieza || echo "NO SE ESTA EJECUTANDO"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Limpieza
+          path: |
+            Limpieza.zip
+            shot1.png
+            shot2.png

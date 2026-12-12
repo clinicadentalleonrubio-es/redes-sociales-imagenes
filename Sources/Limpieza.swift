@@ -40,6 +40,11 @@ enum Cat: String, CaseIterable, Identifiable, Hashable {
     case caches, telegram, logs, xcode, mail, downloads, large, trash
     var id: String { rawValue }
 
+    /// Apartados que pueden contener archivos útiles: nunca entran en el escaneo ni en el total.
+    var reviewOnly: Bool { self == .large || self == .downloads }
+    static var auto: [Cat] { allCases.filter { !$0.reviewOnly } }
+    static var review: [Cat] { allCases.filter { $0.reviewOnly } }
+
     var title: String {
         switch self {
         case .caches: return "Cachés de apps"
@@ -60,7 +65,7 @@ enum Cat: String, CaseIterable, Identifiable, Hashable {
         case .logs: return "Registros de actividad"
         case .xcode: return "DerivedData y simuladores"
         case .mail: return "Copias de adjuntos"
-        case .downloads: return "Más de 90 días"
+        case .downloads: return "Sin abrir en 90 días"
         case .large: return "Más de 500 MB"
         case .trash: return "Ya desechado"
         }
@@ -73,8 +78,8 @@ enum Cat: String, CaseIterable, Identifiable, Hashable {
         case .logs: return "Registros de actividad e informes de fallos de las apps."
         case .xcode: return "Datos derivados, soporte de dispositivos y cachés de simuladores. Xcode los vuelve a generar."
         case .mail: return "Copias de los adjuntos que has abierto desde Mail. Los originales siguen en el correo."
-        case .downloads: return "Elementos de tu carpeta Descargas con más de 90 días. Revísalos: no vienen marcados."
-        case .large: return "Archivos de más de 500 MB en tu carpeta personal. Revísalos uno a uno."
+        case .downloads: return "Elementos que llevan más de 90 días en Descargas y no has abierto en 90 días. Pueden servirte: revisa uno a uno."
+        case .large: return "Archivos de más de 500 MB en tu carpeta personal. Muchos serán importantes (vídeos, copias, imágenes de disco): revisa uno a uno."
         case .trash: return "Lo que ya está en la Papelera. Se elimina para siempre."
         }
     }
@@ -107,7 +112,7 @@ enum Cat: String, CaseIterable, Identifiable, Hashable {
 }
 
 enum Page: Hashable {
-    case scan, disks, cat(Cat)
+    case scan, disks, protected, cat(Cat)
 }
 
 enum ScanState: Equatable {
@@ -196,6 +201,15 @@ enum Scanner {
         return total
     }
 
+    /// Cachés del sistema e iCloud que es mejor no tocar.
+    static func isSystemCache(_ n: String) -> Bool {
+        let skip = ["com.apple.bird", "cloudkit", "com.apple.cloudkit", "com.apple.icloud", "com.apple.nsurlsessiond",
+                    "com.apple.containermanagerd", "familycircle", "com.apple.homed", "com.apple.ap.adprivacyd",
+                    "com.apple.amsengagementd", "com.apple.akd", "com.apple.mediaanalysisd", "com.apple.photoanalysisd"]
+        let l = n.lowercased()
+        return skip.contains { l == $0 || l.hasPrefix($0 + ".") }
+    }
+
     static func isTelegram(_ n: String) -> Bool {
         let l = n.lowercased()
         return l.contains("keepcoder.telegram") || l.contains("org.telegram") || l.hasPrefix("telegram")
@@ -243,7 +257,7 @@ enum Scanner {
         case .caches:
             let (kids, b) = list(h.appendingPathComponent("Library/Caches"))
             res.blocked = b
-            add(kids.filter { !isTelegram($0.lastPathComponent) }, selected: true)
+            add(kids.filter { !isTelegram($0.lastPathComponent) && !isSystemCache($0.lastPathComponent) }, selected: true)
 
         case .telegram:
             // Telegram para macOS (App Store / web)
@@ -288,8 +302,10 @@ enum Scanner {
             res.blocked = b
             let cutoff = Date().addingTimeInterval(-90 * 86_400)
             add(kids.filter { u in
-                let v = try? u.resourceValues(forKeys: [.addedToDirectoryDateKey, .contentModificationDateKey])
-                return (v?.addedToDirectoryDate ?? v?.contentModificationDate ?? Date()) < cutoff
+                let v = try? u.resourceValues(forKeys: [.addedToDirectoryDateKey, .contentModificationDateKey, .contentAccessDateKey])
+                let added = v?.addedToDirectoryDate ?? v?.contentModificationDate ?? Date()
+                let opened = v?.contentAccessDate ?? added
+                return added < cutoff && opened < cutoff
             }, selected: false)
 
         case .large:
@@ -376,15 +392,37 @@ final class Store: ObservableObject {
     @Published var permanent = false
     @Published var cleaning = false
     @Published var toast: Toast?
+    @Published var ignored: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "protegidos") ?? [])
+
+    func isIgnored(_ u: URL) -> Bool {
+        let p = u.path
+        return ignored.contains { p == $0 || p.hasPrefix($0 + "/") }
+    }
+
+    func protect(_ c: Cat, _ it: CleanItem) {
+        ignored.insert(it.url.path)
+        saveIgnored()
+        withAnimation(.spring) { results[c]?.removeAll { $0.id == it.id } }
+        show(Toast(text: "«\(it.name)» protegido: no volverá a aparecer.", symbol: "lock.shield.fill"))
+    }
+
+    func unprotect(_ p: String) {
+        _ = withAnimation(.spring) { ignored.remove(p) }
+        saveIgnored()
+    }
+
+    private func saveIgnored() {
+        UserDefaults.standard.set(Array(ignored).sorted(), forKey: "protegidos")
+    }
 
     func state(_ c: Cat) -> ScanState { states[c] ?? .idle }
     func found(_ c: Cat) -> Int64 { (results[c] ?? []).reduce(0) { $0 + $1.size } }
     func selected(_ c: Cat) -> Int64 { (results[c] ?? []).filter(\.selected).reduce(0) { $0 + $1.size } }
     func selectedCount(_ c: Cat) -> Int { (results[c] ?? []).filter(\.selected).count }
-    var totalFound: Int64 { Cat.allCases.reduce(0) { $0 + found($1) } }
-    var totalSelected: Int64 { Cat.allCases.reduce(0) { $0 + selected($1) } }
-    var totalSelectedCount: Int { Cat.allCases.reduce(0) { $0 + selectedCount($1) } }
-    var hasResults: Bool { !results.isEmpty }
+    var totalFound: Int64 { Cat.auto.reduce(0) { $0 + found($1) } }
+    var totalSelected: Int64 { Cat.auto.reduce(0) { $0 + selected($1) } }
+    var totalSelectedCount: Int { Cat.auto.reduce(0) { $0 + selectedCount($1) } }
+    var hasResults: Bool { Cat.auto.contains { results[$0] != nil } }
 
     func allSelected(_ c: Cat) -> Bool {
         let i = results[c] ?? []
@@ -418,7 +456,7 @@ final class Store: ObservableObject {
     func scanAll() async {
         guard !scanning else { return }
         withAnimation(.spring) { scanning = true; progress = 0 }
-        let all = Cat.allCases
+        let all = Cat.auto
         for (i, c) in all.enumerated() {
             current = c
             await scan(c)
@@ -434,7 +472,7 @@ final class Store: ObservableObject {
         states[c] = .scanning
         let r = await Task.detached(priority: .userInitiated) { Scanner.scan(c) }.value
         withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
-            results[c] = r.items
+            results[c] = r.items.filter { !isIgnored($0.url) }
             states[c] = .done
             completions += 1
         }
@@ -627,6 +665,7 @@ struct ContentView: View {
         switch page ?? .scan {
         case .scan: ScanView(page: $page)
         case .disks: DisksView()
+        case .protected: ProtectedView()
         case .cat(let c): CategoryView(cat: c).id(c)
         }
     }
@@ -727,13 +766,26 @@ struct Sidebar: View {
                     .tag(Optional(Page.disks))
             }
             Section("Limpieza") {
-                ForEach(Cat.allCases) { c in
+                ForEach(Cat.auto) { c in
                     SideRow(title: c.title, symbol: c.symbol, color: c.color,
                             detail: store.state(c) == .done ? fmt(store.found(c)) : nil,
                             trigger: page == Page.cat(c) ? 1 : 0,
                             active: store.state(c) == .scanning)
                         .tag(Optional(Page.cat(c)))
                 }
+            }
+            Section("Revisar a mano") {
+                ForEach(Cat.review) { c in
+                    SideRow(title: c.title, symbol: c.symbol, color: c.color,
+                            detail: store.state(c) == .done ? fmt(store.found(c)) : nil,
+                            trigger: page == Page.cat(c) ? 1 : 0,
+                            active: store.state(c) == .scanning)
+                        .tag(Optional(Page.cat(c)))
+                }
+                SideRow(title: "Protegidos", symbol: "lock.shield.fill", color: Color(red: 0.55, green: 0.5, blue: 0.95),
+                        detail: store.ignored.isEmpty ? nil : "\(store.ignored.count)",
+                        trigger: page == Page.protected ? 1 : 0)
+                    .tag(Optional(Page.protected))
             }
         }
         .listStyle(.sidebar)
@@ -872,7 +924,7 @@ struct ScanView: View {
                 VStack(spacing: 6) {
                     Text(store.hasResults && !store.scanning ? "Esto es lo que puedes liberar" : "Escaneo inteligente")
                         .font(.system(size: 32, weight: .bold, design: .rounded))
-                    Text("Cachés, Telegram, registros, restos de Xcode, descargas antiguas y Papelera en un solo clic.")
+                    Text("Solo lo que se puede borrar sin perder nada. Descargas y archivos grandes se revisan aparte, a mano.")
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
@@ -901,7 +953,7 @@ struct ScanView: View {
                 .keyboardShortcut(.return)
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 16)], spacing: 16) {
-                    ForEach(Cat.allCases) { c in
+                    ForEach(Cat.auto) { c in
                         CatCard(cat: c) { page = .cat(c) }
                     }
                 }
@@ -917,7 +969,7 @@ struct ScanView: View {
                 CleanBar(amount: store.totalSelected, count: store.totalSelectedCount) { confirm = true }
             }
         }
-        .modifier(CleanAlert(isPresented: $confirm, cats: Cat.allCases))
+        .modifier(CleanAlert(isPresented: $confirm, cats: Cat.auto))
     }
 }
 
@@ -1177,13 +1229,17 @@ struct CategoryView: View {
                        text: "macOS no deja leer esta carpeta. Da «Acceso total al disco» a Limpieza en Ajustes del Sistema, reabre la app y vuelve a analizar.",
                        button: "Abrir Ajustes", action: { store.openFullDiskAccess() })
             }
+            if !cat.reviewOnly && !items.isEmpty {
+                Notice(symbol: "lock.shield.fill", color: .mintGlow,
+                       text: "¿Algo que quieres conservar? Pulsa su escudo y no volverá a aparecer.")
+            }
             if cat == .telegram && store.telegramRunning {
                 Notice(symbol: "paperplane.fill", color: cat.color,
                        text: "Telegram está abierto. Se cerrará automáticamente antes de limpiar.")
             }
             if cat == .large || cat == .downloads {
                 Notice(symbol: "hand.raised.fill", color: .yellow,
-                       text: "Aquí no viene nada marcado: elige tú qué borrar.")
+                       text: "Aquí aparecen archivos que pueden servirte, así que nada viene marcado. Pulsa el escudo de un archivo para protegerlo y que no vuelva a salir.")
             }
         }
         .padding(.horizontal, 28)
@@ -1257,6 +1313,14 @@ struct ItemRow: View {
                 .font(.callout.monospacedDigit())
                 .frame(width: 84, alignment: .trailing)
             Button {
+                store.protect(cat, item)
+            } label: {
+                Image(systemName: "lock.shield")
+            }
+            .buttonStyle(.borderless)
+            .help("Proteger: no volver a mostrarlo")
+            .opacity(hover ? 1 : 0.35)
+            Button {
                 NSWorkspace.shared.activateFileViewerSelecting([item.url])
             } label: {
                 Image(systemName: "magnifyingglass")
@@ -1264,6 +1328,11 @@ struct ItemRow: View {
             .buttonStyle(.borderless)
             .help("Mostrar en Finder")
             .opacity(hover ? 1 : 0.35)
+        }
+        .contextMenu {
+            Button("Proteger (no volver a mostrar)") { store.protect(cat, item) }
+            Button("Mostrar en Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+            Button("Abrir") { NSWorkspace.shared.open(item.url) }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -1373,6 +1442,70 @@ struct DiskCard: View {
         .glassCard(22)
         .onAppear {
             withAnimation(.spring(response: 1.2, dampingFraction: 0.8).delay(0.15)) { shown = true }
+        }
+    }
+}
+
+// MARK: - Protegidos
+
+struct ProtectedView: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        let paths = store.ignored.sorted()
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 18) {
+                IconTile(symbol: "lock.shield.fill", color: Color(red: 0.55, green: 0.5, blue: 0.95), size: 68, trigger: paths.count)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Protegidos").font(.system(size: 28, weight: .bold, design: .rounded))
+                    Text("Archivos y carpetas que Limpieza no volverá a mostrar ni a borrar.")
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 36)
+            .padding(.bottom, 20)
+
+            if paths.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 54))
+                        .foregroundStyle(.secondary)
+                        .symbolEffect(.pulse)
+                    Text("Aún no has protegido nada").font(.title3.bold())
+                    Text("Pulsa el escudo junto a cualquier archivo de la lista para protegerlo.")
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(paths, id: \.self) { p in
+                            HStack(spacing: 12) {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: p))
+                                    .resizable()
+                                    .frame(width: 30, height: 30)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text((p as NSString).lastPathComponent).lineLimit(1)
+                                    Text(p.replacingOccurrences(of: Scanner.home.path, with: "~"))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer()
+                                Button("Quitar protección") { store.unprotect(p) }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.04)))
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
+                }
+            }
         }
     }
 }
